@@ -84,6 +84,67 @@ enum PanRegistry {
 
 // MARK: - 夸克 / UC
 
+/// 夸克/UC 的 Cookie 处理（对齐上游 `QuarkCookieUtil`）。
+///
+/// 两件事决定直链能不能下：
+/// 1. `__puus`（会话令牌）**有效期约 3 小时**，过期后 CDN 直接回 **412**；
+///    刷新办法是剥掉它请求任意接口（`/1/clouddrive/config`），服务端会在 `Set-Cookie` 里重发。
+/// 2. 游客直链（`dl-guest-*`）必须回带同一次取链响应里下发的 **`__pugs`**，缺了同样 412。
+///
+/// ★ 这是上游 AList quark_uc 的实测结论（AlistGo/alist#830：夸克下载 412），不是猜的。
+enum QuarkCookie {
+
+    /// 会随响应下发的令牌
+    private static let tokenNames = ["__puus", "__pus", "__pugs"]
+
+    /// `a=1; b=2` → [(a,1), (b,2)]
+    static func pairs(_ cookie: String) -> [(name: String, value: String)] {
+        cookie.split(separator: ";").compactMap { item in
+            let trimmed = item.trimmingCharacters(in: .whitespaces)
+            guard let index = trimmed.firstIndex(of: "=") else { return nil }
+            let name = String(trimmed[trimmed.startIndex..<index]).trimmingCharacters(in: .whitespaces)
+            let value = String(trimmed[trimmed.index(after: index)...])
+            guard !name.isEmpty else { return nil }
+            return (name, value)
+        }
+    }
+
+    /// 去掉某个字段（刷新会话前要剥掉旧的 `__puus`）
+    static func stripping(_ name: String, from cookie: String) -> String {
+        pairs(cookie)
+            .filter { $0.name != name }
+            .map { "\($0.name)=\($0.value)" }
+            .joined(separator: "; ")
+    }
+
+    /// 从 `Set-Cookie` 头里取某个字段的值。
+    ///
+    /// 用正则而不是拼字符串：多个 `Set-Cookie` 被 URLSession 合成一条逗号分隔的串，
+    /// 而 `Expires=Wed, 21 Oct…` 里的逗号会把朴素 split 切坏。
+    static func value(_ name: String, in setCookie: String) -> String? {
+        guard !setCookie.isEmpty else { return nil }
+        let pattern = "(?:^|[;,])\\s*\(name)=([^;,\\s]+)"
+        guard let groups = RegexUtil.match(pattern, in: setCookie), groups.count > 1 else { return nil }
+        let value = groups[1]
+        return value.isEmpty ? nil : value
+    }
+
+    /// 把 `Set-Cookie` 里的令牌合并回现有 Cookie（其余字段原样保留）
+    static func merge(base: String, setCookie: String) -> String {
+        guard !setCookie.isEmpty else { return base }
+        var ordered = pairs(base)
+        for name in tokenNames {
+            guard let fresh = value(name, in: setCookie) else { continue }
+            if let index = ordered.firstIndex(where: { $0.name == name }) {
+                ordered[index].value = fresh
+            } else {
+                ordered.append((name, fresh))
+            }
+        }
+        return ordered.map { "\($0.name)=\($0.value)" }.joined(separator: "; ")
+    }
+}
+
 /// 一家公司的两套皮：夸克网盘与 UC 网盘。接口路径几乎一样，但**域名、query 串、
 /// detail 版本号、User-Agent 都不一样**，所以做成一份配置而不是三个方法各写一遍。
 private struct QuarkConfig {
@@ -171,15 +232,92 @@ final class QuarkFamily: PanAPI {
         return headers
     }
 
+    // MARK: 会话续期（__puus）
+
+    /// `__puus` 有效期约 3 小时，过期后**取到的直链一请求就 412**；
+    /// 上游提前到 90 分钟刷新（`PUUS_REFRESH_INTERVAL_MS`），这里照做。
+    private static let puusLifetime: TimeInterval = 90 * 60
+    private static let sessionLock = NSLock()
+    /// 平台 → 刷新后的会话 Cookie
+    private static var refreshedCookie: [String: String] = [:]
+    /// 平台 → 上次刷新时刻
+    private static var refreshedAt: [String: Date] = [:]
+
+    /// 取一个「新鲜」的会话 Cookie：缓存没过期就用缓存，否则刷新一次。
+    /// 刷新失败退回原 Cookie（宁可尝试，也不要直接把下载拦住）。
+    private func activeCookie(_ raw: String) async -> String {
+        guard !raw.isEmpty else { return raw }
+        let key = platform.rawValue
+        Self.sessionLock.lock()
+        let cached = Self.refreshedCookie[key]
+        let stamp = Self.refreshedAt[key]
+        Self.sessionLock.unlock()
+        if let cached, let stamp, Date().timeIntervalSince(stamp) < Self.puusLifetime {
+            return cached
+        }
+        if let merged = await refreshSession(raw) {
+            Self.sessionLock.lock()
+            Self.refreshedCookie[key] = merged
+            Self.refreshedAt[key] = Date()
+            Self.sessionLock.unlock()
+            return merged
+        }
+        return cached ?? raw
+    }
+
+    /// 剥掉 `__puus` → GET `/config` → 把 `Set-Cookie` 里新下发的 `__puus/__pus` 合并回原 Cookie。
+    ///
+    /// 为什么要剥：带着过期令牌请求时服务端不会重发；AList 的 `refreshPuus` 就是这么做的，
+    /// 也是上游修掉「夸克下载 412」的关键一步。
+    private func refreshSession(_ cookie: String) async -> String? {
+        let stripped = QuarkCookie.stripping("__puus", from: cookie)
+        var headers: [String: String] = [
+            "Accept": "application/json, text/plain, */*",
+            "User-Agent": config.userAgent,
+            "Referer": referer
+        ]
+        if !stripped.isEmpty { headers["Cookie"] = stripped }
+        let url = "\(host)/1/clouddrive/config?\(config.shareQuery)"
+        guard let response = try? await client.get(url, headers: headers, referer: referer),
+              response.isOK else { return nil }
+        let merged = QuarkCookie.merge(base: cookie, setCookie: response.headers["set-cookie"] ?? "")
+        return merged == cookie ? nil : merged
+    }
+
+    /// POST 并**保留响应头**：游客直链要的 `__pugs` 只出现在 `Set-Cookie` 里，
+    /// 只拿 JSON 的 `postJSON` 会把它丢掉，随后下载就是 412。
+    private func postWithHeaders(_ url: String, body: [String: Any], cookie: String) async throws -> HTTPResponse {
+        let data = (try? JSONSerialization.data(withJSONObject: body)) ?? Data("{}".utf8)
+        var merged = headers(cookie: cookie)
+        merged["Content-Type"] = "application/json"
+        do {
+            let response = try await client.request(
+                url,
+                method: "POST",
+                headers: merged,
+                body: data,
+                referer: referer
+            )
+            guard response.isOK else { throw HTTPError.status(response.status, response.text) }
+            guard response.jsonObject is [String: Any] else {
+                throw HTTPError.decode(String(decoding: response.data.prefix(160), as: UTF8.self))
+            }
+            return response
+        } catch let error as HTTPError {
+            throw Self.mapHTTPError(error, platform: platform)
+        }
+    }
+
     // MARK: 1. 会话票据
 
     func snapshot(share: ParsedShare, cookie: String) async throws -> ShareSnapshot {
+        let active = await activeCookie(cookie)
         let url = "\(host)/1/clouddrive/share/sharepage/token?\(config.shareQuery)"
         let body: [String: Any] = [
             "pwd_id": share.shareId,
             "passcode": share.pwd ?? ""
         ]
-        let json = try await post(url, body: body, cookie: cookie)
+        let json = try await post(url, body: body, cookie: active)
         try Self.check(json, hasPasscode: share.hasPasscode, platform: platform)
 
         let stoken = JSONSearch.string(in: json, keys: ["stoken"]) ?? ""
@@ -194,13 +332,14 @@ final class QuarkFamily: PanAPI {
             title: title,
             stoken: stoken
         )
-        snapshot.entries = try await entries(in: snapshot, dirId: "0", cookie: cookie)
+        snapshot.entries = try await entries(in: snapshot, dirId: "0", cookie: active)
         return snapshot
     }
 
     // MARK: 2. 列目录
 
     func entries(in snapshot: ShareSnapshot, dirId: String, cookie: String) async throws -> [ShareEntry] {
+        let active = await activeCookie(cookie)
         var components = URLComponents(string: "\(host)\(config.detailPath)")
         components?.queryItems = [
             URLQueryItem(name: "pr", value: platform == .uc ? "UCBrowser" : "ucpro"),
@@ -220,7 +359,7 @@ final class QuarkFamily: PanAPI {
             throw PanError.message("目录地址构造失败")
         }
 
-        let json = try await get(url, cookie: cookie)
+        let json = try await get(url, cookie: active)
         try Self.check(json, hasPasscode: true, platform: platform)
 
         let list = JSONSearch.array(in: json, path: ["data", "list"])
@@ -272,6 +411,7 @@ final class QuarkFamily: PanAPI {
             throw PanError.message("列表里没有 share_fid_token，无法换取直链；请下拉刷新分享后重试")
         }
 
+        let active = await activeCookie(cookie)
         let url = "\(host)/1/clouddrive/file/download?\(config.downloadQuery)"
         // 字段名是 fids / fids_token（不是 fid_token_list），pwd_id 与 stoken 一起提交；
         // speedup_session / token 是「社交转存」用的占位，官方前端同样传空串。
@@ -284,7 +424,8 @@ final class QuarkFamily: PanAPI {
             "token": ""
         ]
 
-        let json = try await post(url, body: body, cookie: cookie)
+        let response = try await postWithHeaders(url, body: body, cookie: active)
+        let json = response.json
         try Self.checkDownload(json, platform: platform)
 
         guard let item = JSONSearch.array(in: json, path: ["data"]).first as? [String: Any] else {
@@ -301,20 +442,31 @@ final class QuarkFamily: PanAPI {
         if name.isEmpty { name = entry.name }
         let size = JSONSearch.num(item, "size")
 
-        // 直链防盗链：Referer 必须是网页域名，UC 缺了会被限速到 ~100KB/s
-        var downloadHeaders: [String: String] = [
-            "User-Agent": HTTPClient.uaDesktop,
-            "Referer": referer
-        ]
-        if !cookie.isEmpty { downloadHeaders["Cookie"] = cookie }
-
         return ShareDownloadLink(
             url: link,
             fileName: name,
             size: size > 0 ? size : entry.size,
-            headers: downloadHeaders,
+            headers: downloadHeaders(for: link, activeCookie: active, response: response),
             platform: platform
         )
+    }
+
+    /// 直链请求头：**必须与取链时刻的会话一致**，否则 CDN 回 412。
+    ///
+    /// 三个要点（都来自上游实测）：
+    /// 1. UA 用取链时那个 PC 客户端 UA，不能换成浏览器 UA —— 签名与环境是绑的；
+    /// 2. `Referer` 必须是 `https://pan.quark.cn/`（UC 是 `https://drive.uc.cn/`）；
+    /// 3. 游客直链（`dl-guest-*`）要回带同一次取链响应下发的 `__pugs`，登录态则用会话 Cookie。
+    private func downloadHeaders(for link: String, activeCookie: String, response: HTTPResponse) -> [String: String] {
+        var headers: [String: String] = [
+            "User-Agent": config.userAgent,
+            "Referer": referer
+        ]
+        let pugs = QuarkCookie.value("__pugs", in: response.headers["set-cookie"] ?? "")
+        let isGuestLink = link.contains("dl-guest") || activeCookie.isEmpty
+        let cookie = (isGuestLink ? (pugs ?? activeCookie) : activeCookie)
+        if !cookie.isEmpty { headers["Cookie"] = cookie }
+        return headers
     }
 
     // MARK: 请求（统一把 HTTPError 翻成 PanError）
@@ -411,6 +563,7 @@ final class QuarkFamily: PanAPI {
 extension QuarkFamily: DriveAPI {
 
     func list(parentId: String, cookie: String) async throws -> [DriveFile] {
+        let active = await activeCookie(cookie)
         var components = URLComponents(string: "\(host)/1/clouddrive/file/sort")
         components?.queryItems = [
             URLQueryItem(name: "pr", value: platform == .uc ? "UCBrowser" : "ucpro"),
@@ -430,7 +583,7 @@ extension QuarkFamily: DriveAPI {
             throw PanError.message("目录地址构造失败")
         }
 
-        let json = try await get(url, cookie: cookie)
+        let json = try await get(url, cookie: active)
         try Self.check(json, hasPasscode: true, platform: platform)
 
         let list = JSONSearch.array(in: json, path: ["data", "list"])
@@ -447,10 +600,12 @@ extension QuarkFamily: DriveAPI {
     }
 
     func downloadLink(for file: DriveFile, cookie: String) async throws -> ShareDownloadLink {
+        let active = await activeCookie(cookie)
         let url = "\(host)/1/clouddrive/file/download?\(config.downloadQuery)"
         let body: [String: Any] = ["fids": [file.id]]
 
-        let json = try await post(url, body: body, cookie: cookie)
+        let response = try await postWithHeaders(url, body: body, cookie: active)
+        let json = response.json
         try Self.checkDownload(json, platform: platform)
 
         guard let item = JSONSearch.array(in: json, path: ["data"]).first as? [String: Any] else {
@@ -467,17 +622,11 @@ extension QuarkFamily: DriveAPI {
         if name.isEmpty { name = file.name }
         let size = JSONSearch.num(item, "size")
 
-        var downloadHeaders: [String: String] = [
-            "User-Agent": HTTPClient.uaDesktop,
-            "Referer": referer
-        ]
-        if !cookie.isEmpty { downloadHeaders["Cookie"] = cookie }
-
         return ShareDownloadLink(
             url: link,
             fileName: name,
             size: size > 0 ? size : file.size,
-            headers: downloadHeaders,
+            headers: downloadHeaders(for: link, activeCookie: active, response: response),
             platform: platform
         )
     }

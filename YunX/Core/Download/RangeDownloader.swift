@@ -78,11 +78,11 @@ enum DownloadError: LocalizedError {
         let tail = detail.isEmpty ? "" : "（服务器原文：\(detail)）"
         switch code {
         case 401, 403:
-            return "直链被拒绝（\(code)），通常是登录态过期或防盗链校验失败\(tail)"
+            return "直链被拒绝（\(code)），通常是登录态过期或防盗链校验失败；请到「账号」页重新登录后再解析\(tail)"
         case 404, 410:
-            return "直链已失效（\(code)），请回到解析页重新解析一次\(tail)"
+            return "直链已失效（\(code)），请回到解析页重新点一次下载\(tail)"
         case 412:
-            return "服务器风控拦截（412），已自动降速重试仍失败，稍等几分钟再重新解析\(tail)"
+            return "直链签名被拒（412）：要么是网盘直链过期（有效期通常十几分钟），要么是并发过高被 CDN 风控。已自动降速重试；仍失败请回到解析页重新取一次直链\(tail)"
         case 416:
             return "分片区间不被接受（416），已尝试重算区间\(tail)"
         case 429:
