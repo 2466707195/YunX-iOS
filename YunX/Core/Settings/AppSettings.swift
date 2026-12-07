@@ -122,7 +122,9 @@ final class AppSettings: ObservableObject {
 
     static func defaultThreads(_ key: String) -> Int {
         switch key {
-        case DownloadPlatform.video: return 16
+        // 视频平台（抖音/快手/B 站）的 CDN 边缘节点对高并发很敏感，开 16 条经常直接被 412 拦下，
+        // 8 条是实测「速度够快又不触发风控」的平衡点；被限流时下载内核还会自动再往下压。
+        case DownloadPlatform.video: return 8
         case DownloadPlatform.generic, DownloadPlatform.github: return 8
         default: return 32
         }

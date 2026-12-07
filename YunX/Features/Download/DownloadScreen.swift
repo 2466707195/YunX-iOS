@@ -258,15 +258,18 @@ struct DownloadScreen: View {
                     .monospacedDigit()
                 }
 
-                if task.status == .failed, !task.errorMessage.isEmpty {
+                if !task.errorMessage.isEmpty, task.status == .failed || task.status == .running {
                     HStack(spacing: 8) {
-                        Text(task.errorMessage)
+                        // 运行中出现错误 = 正在自动重试，用琥珀色；彻底失败才是红色
+                        Text(task.status == .failed ? task.errorMessage : "自动重试中：\(task.errorMessage)")
                             .font(.system(size: 11))
-                            .foregroundStyle(Aurora.danger)
+                            .foregroundStyle(task.status == .failed ? Aurora.danger : Aurora.warning)
                             .lineLimit(2)
                         Spacer(minLength: 0)
-                        TextLinkButton(text: "重试", systemIcon: "arrow.clockwise") {
-                            downloads.retry(task.id)
+                        if task.status == .failed {
+                            TextLinkButton(text: "重试", systemIcon: "arrow.clockwise") {
+                                downloads.retry(task.id)
+                            }
                         }
                     }
                 }

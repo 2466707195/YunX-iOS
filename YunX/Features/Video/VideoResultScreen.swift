@@ -91,8 +91,6 @@ struct VideoResultScreen: View {
                         )
                         imageGrid
                     }
-
-                    disclaimer
                 }
                 .padding(.horizontal, AuroraMetrics.pagePadding)
                 .padding(.top, 4)
@@ -317,13 +315,5 @@ struct VideoResultScreen: View {
                 }
             }
         }
-    }
-
-    private var disclaimer: some View {
-        Text("内容版权归原作者所有，下载仅用于个人学习与备份，请勿传播。")
-            .font(.system(size: 11))
-            .foregroundStyle(Aurora.muted)
-            .padding(.horizontal, 6)
-            .padding(.top, 6)
     }
 }

@@ -326,17 +326,75 @@ final class DownloadManager: ObservableObject {
         guard let snapshot = tasks.first(where: { $0.id == id }) else { return }
         let box = boxes[id] ?? ProgressBox()
         let started = Date()
+        // 设置里的「失败自动重试」之前是个摆设，这里真正接上：
+        // 整条任务级重试，每轮重新 probe（直链可能已 302 到新节点、分片大小重新对齐）
+        let maxAttempts = max(0, settings.autoRetryCount) + 1
+        var finalURL: URL?
 
-        do {
-            let finalURL: URL
-            if snapshot.isHls {
-                finalURL = try await runHls(task: snapshot, flag: flag, box: box)
-            } else if !snapshot.audioUrl.isEmpty {
-                finalURL = try await runSplit(task: snapshot, flag: flag, box: box)
-            } else {
-                finalURL = try await runSingle(task: snapshot, flag: flag, box: box)
+        for attempt in 0..<maxAttempts {
+            guard let current = tasks.first(where: { $0.id == id }) else { return }
+            do {
+                finalURL = try await execute(task: current, flag: flag, box: box)
+                break
+            } catch {
+                if flag.isSet || isCancellation(error) {
+                    update(id) { task in
+                        task.status = .paused
+                        task.isPreparing = false
+                        task.liveSpeed = 0
+                    }
+                    runners[id] = nil
+                    downloaders[id] = nil
+                    flags[id] = nil
+                    boxes[id] = nil
+                    persist()
+                    pump()
+                    if runningCount == 0 { stopTicker() }
+                    return
+                }
+
+                let message = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+                let isLast = attempt >= maxAttempts - 1
+                if isLast {
+                    update(id) { task in
+                        task.status = .failed
+                        task.isPreparing = false
+                        task.liveSpeed = 0
+                        task.errorMessage = message
+                    }
+                    if let failed = tasks.first(where: { $0.id == id }) {
+                        onEvent?(.failed(failed, message))
+                    }
+                    break
+                }
+
+                // 还有机会：把失败原因挂在行上，让用户看见是在自动重试而不是卡住
+                update(id) { task in
+                    task.status = .running
+                    task.isPreparing = true
+                    task.liveSpeed = 0
+                    task.errorMessage = message
+                }
+                persist()
+                let wait = min(10.0, 1.5 * pow(2, Double(attempt)))
+                let sleep = UInt64(wait * 1_000_000_000)
+                try? await Task.sleep(nanoseconds: sleep)
+                if flag.isSet {
+                    update(id) { task in
+                        task.status = .paused
+                        task.isPreparing = false
+                        task.errorMessage = ""
+                    }
+                    break
+                }
+                update(id) { task in
+                    task.errorMessage = ""
+                    task.isPreparing = true
+                }
             }
+        }
 
+        if let finalURL {
             let elapsed = max(Date().timeIntervalSince(started), 0.2)
             update(id) { task in
                 task.status = .completed
@@ -351,25 +409,6 @@ final class DownloadManager: ObservableObject {
             if let finished = tasks.first(where: { $0.id == id }) {
                 onEvent?(.finished(finished))
             }
-        } catch {
-            if flag.isSet || isCancellation(error) {
-                update(id) { task in
-                    task.status = .paused
-                    task.isPreparing = false
-                    task.liveSpeed = 0
-                }
-            } else {
-                let message = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
-                update(id) { task in
-                    task.status = .failed
-                    task.isPreparing = false
-                    task.liveSpeed = 0
-                    task.errorMessage = message
-                }
-                if let failed = tasks.first(where: { $0.id == id }) {
-                    onEvent?(.failed(failed, message))
-                }
-            }
         }
 
         runners[id] = nil
@@ -379,6 +418,17 @@ final class DownloadManager: ObservableObject {
         persist()
         pump()
         if runningCount == 0 { stopTicker() }
+    }
+
+    /// 真正干活的单轮：按任务类型选下载通道
+    private func execute(task snapshot: DownloadTask, flag: CancellationFlag, box: ProgressBox) async throws -> URL {
+        if snapshot.isHls {
+            return try await runHls(task: snapshot, flag: flag, box: box)
+        }
+        if !snapshot.audioUrl.isEmpty {
+            return try await runSplit(task: snapshot, flag: flag, box: box)
+        }
+        return try await runSingle(task: snapshot, flag: flag, box: box)
     }
 
     /// 普通单文件：Range 分片并发

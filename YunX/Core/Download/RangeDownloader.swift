@@ -4,17 +4,56 @@ import Foundation
 
 enum DownloadError: LocalizedError {
 
+    /// 只拿到状态码（探测阶段，不读正文）
     case badStatus(Int)
+    /// 拿到状态码 + 服务器原始应答片段（分片阶段，读了一小段正文）
+    case serverRejected(code: Int, detail: String)
     case notResumable
     case noSpace(need: Int64, free: Int64)
     case cancelled
     case io(String)
+    /// 分片长度不够：服务器提前断了连接
+    case incomplete(expect: Int64, got: Int64)
     case empty
+
+    /// 这些状态码值得重试：CDN 边缘节点抽风、风控临时限流、直链签名抖动。
+    /// ★ 412 是各平台 CDN 最爱的「风控/限流」状态码（B 站、快手、夸克都会用它），
+    ///   同一时刻换个连接、换台边缘节点往往就通了，所以必须重试而不是直接判失败。
+    static let retryableCodes: Set<Int> = [403, 408, 412, 416, 425, 429, 500, 502, 503, 504, 520, 521, 522, 524]
+
+    /// 限流类：需要**降低并发**，光重试不够
+    static let throttleCodes: Set<Int> = [403, 412, 429, 503]
+
+    var statusCode: Int? {
+        switch self {
+        case .badStatus(let code): return code
+        case .serverRejected(let code, _): return code
+        default: return nil
+        }
+    }
+
+    /// 重试有没有意义
+    var isRetryable: Bool {
+        if let code = statusCode { return Self.retryableCodes.contains(code) }
+        switch self {
+        // 网络层中断、超时、长度不够：换条连接基本能救回来
+        case .io, .incomplete: return true
+        default: return false
+        }
+    }
+
+    /// 是不是「被限流」——命中时要把并发降下来
+    var isThrottled: Bool {
+        guard let code = statusCode else { return false }
+        return Self.throttleCodes.contains(code)
+    }
 
     var errorDescription: String? {
         switch self {
         case .badStatus(let code):
-            return "服务器返回 \(code)，直链可能已过期（网盘直链通常只有 15~30 分钟有效期）"
+            return Self.describe(code: code, detail: "")
+        case .serverRejected(let code, let detail):
+            return Self.describe(code: code, detail: detail)
         case .notResumable:
             return "该直链不支持分片，已回退单线程下载"
         case .noSpace(let need, let free):
@@ -25,8 +64,33 @@ enum DownloadError: LocalizedError {
             return "已取消"
         case .io(let detail):
             return "写入失败：\(detail)"
+        case .incomplete(let expect, let got):
+            let e = ByteCountFormatter.string(fromByteCount: expect, countStyle: .file)
+            let g = ByteCountFormatter.string(fromByteCount: got, countStyle: .file)
+            return "连接被提前断开（分片只下到 \(g) / \(e)）"
         case .empty:
             return "服务器返回了空内容"
+        }
+    }
+
+    /// 把 HTTP 状态码翻成用户能看懂的下一步动作。
+    private static func describe(code: Int, detail: String) -> String {
+        let tail = detail.isEmpty ? "" : "（服务器原文：\(detail)）"
+        switch code {
+        case 401, 403:
+            return "直链被拒绝（\(code)），通常是登录态过期或防盗链校验失败\(tail)"
+        case 404, 410:
+            return "直链已失效（\(code)），请回到解析页重新解析一次\(tail)"
+        case 412:
+            return "服务器风控拦截（412），已自动降速重试仍失败，稍等几分钟再重新解析\(tail)"
+        case 416:
+            return "分片区间不被接受（416），已尝试重算区间\(tail)"
+        case 429:
+            return "请求过于频繁被限流（429），已自动降速\(tail)"
+        case 500...599:
+            return "服务器临时故障（\(code)），已自动重试\(tail)"
+        default:
+            return "服务器返回 \(code)，直链可能已过期（网盘直链通常只有 15~30 分钟有效期）\(tail)"
         }
     }
 }
@@ -51,9 +115,79 @@ struct RangeProbe {
     let contentType: String
 }
 
+// MARK: - 并发闸门
+
+/// 自适应并发闸门。
+///
+/// 为什么需要它：抖音/快手/B 站的 CDN 在同一个 IP 上开 16 条 Range 连接时，
+/// 边缘节点会直接拿 412/429 回你——这不是直链坏了，是「你太快了」。
+/// 正确做法是**降并发重试**，而不是整条任务判失败：
+/// - 命中限流 → 并发腰斩（最低 1 条）；
+/// - 连续若干个分片顺利下完 → 每次 +1 缓慢回升，别一上来又炸。
+final class ConcurrencyGovernor {
+
+    private let lock = NSLock()
+    private let maxCap: Int
+    private var cap: Int
+    private var successStreak = 0
+
+    init(maxCap: Int) {
+        self.maxCap = max(1, maxCap)
+        self.cap = self.maxCap
+    }
+
+    /// 当前允许同时在跑的分片数
+    var limit: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return cap
+    }
+
+    /// 命中限流：并发腰斩
+    func slowDown() {
+        lock.lock()
+        cap = max(1, cap / 2)
+        successStreak = 0
+        lock.unlock()
+    }
+
+    /// 顺利下完一片：攒够 4 片回升 1 条
+    func speedUp() {
+        lock.lock()
+        successStreak += 1
+        if successStreak >= 4 {
+            successStreak = 0
+            cap = min(maxCap, cap + 1)
+        }
+        lock.unlock()
+    }
+}
+
+// MARK: - 重试策略
+
+/// 单片重试策略：指数退避 + 抖动，避免多片同时重试又撞在一起。
+struct RetryPolicy {
+
+    var attempts: Int = 4
+    var baseDelay: TimeInterval = 0.6
+    var maxDelay: TimeInterval = 6
+
+    static let `default` = RetryPolicy()
+
+    func delay(forAttempt attempt: Int, throttled: Bool) -> TimeInterval {
+        let growth = baseDelay * pow(2, Double(max(0, attempt - 1)))
+        // 被限流时等更久，让节点的限流窗口过去
+        let scaled = throttled ? growth * 2.5 : growth
+        let capped = min(maxDelay, scaled)
+        // ±30% 抖动
+        let jitter = Double.random(in: 0.7...1.3)
+        return max(0.2, capped * jitter)
+    }
+}
+
 // MARK: - 分片下载器
 
-/// Range 分片并发 + 断点续传。
+/// Range 分片并发 + 断点续传 + 自适应重试。
 ///
 /// 工作方式（与上游 `ChunkDownloader` 的关键行为一致）：
 /// 1. `probe`：用 `Range: bytes=0-0` 探一次，拿 `Content-Range` 里的总大小，并确认服务器支持分片；
@@ -62,11 +196,16 @@ struct RangeProbe {
 /// 3. 每片独立下载到分片临时文件 → 按偏移写入预分配的 `.part` 文件 → 删临时文件；
 ///    中途取消时临时文件留在原地，下次从它的长度接着要 Range；
 /// 4. 全部完成后 `.part` 直接改名成成品，**不需要再合并一遍**（省一次全量磁盘拷贝）。
+///
+/// ★ 单片失败不再直接毁掉整个任务：先就地重试；命中 412/429 这类风控码时
+///   同时把并发降下来（见 `ConcurrencyGovernor`），绝大多数「下载到一半报 412」
+///   都是并发过高被 CDN 边缘节点拦下的，降速后能自己走完。
 final class RangeDownloader {
 
     private let lock = NSLock()
     private var activeFetchers: [UUID: ChunkFetcher] = [:]
     private var cancelled = false
+    private let retryPolicy = RetryPolicy.default
 
     // MARK: 探测
 
@@ -76,7 +215,23 @@ final class RangeDownloader {
     ///   整个文件，用 `data(for:)` 会把 13 GB 全塞进内存直接 OOM。所以这里用 delegate
     ///   在 `didReceive response` 里读完头部立刻 `completionHandler(.cancel)`。
     func probe(url: String, headers: [String: String]) async throws -> RangeProbe {
-        try await RangeProber().run(url: url, headers: headers)
+        var attempt = 0
+        var lastError: Error = DownloadError.empty
+        while attempt <= retryPolicy.attempts {
+            if isCancelled() { throw DownloadError.cancelled }
+            do {
+                return try await RangeProber().run(url: url, headers: headers)
+            } catch {
+                lastError = error
+                guard attempt < retryPolicy.attempts,
+                      let downloadError = error as? DownloadError,
+                      downloadError.isRetryable || downloadError.isThrottled else { throw error }
+                attempt += 1
+                let wait = retryPolicy.delay(forAttempt: attempt, throttled: downloadError.isThrottled)
+                try? await Task.sleep(nanoseconds: UInt64(wait * 1_000_000_000))
+            }
+        }
+        throw lastError
     }
 
     // MARK: 分片规划
@@ -104,7 +259,7 @@ final class RangeDownloader {
     /// - Parameters:
     ///   - partURL: 预分配的半成品文件
     ///   - completedChunks: 已下完的分片下标（断点续传的账本）
-    ///   - parallelism: 同时开几条连接（不超过分片数）
+    ///   - parallelism: 同时开几条连接（不超过分片数），运行中会被自适应闸门压低
     func download(
         url: String,
         headers: [String: String],
@@ -132,11 +287,13 @@ final class RangeDownloader {
             if existing > 0 { onProgress(range.index, min(existing, range.length)) }
         }
 
-        let limit = max(1, min(parallelism, pending.count))
+        let governor = ConcurrencyGovernor(maxCap: max(1, min(parallelism, pending.count)))
+        let policy = retryPolicy
+
         try await withThrowingTaskGroup(of: Void.self) { group in
             var cursor = 0
             var running = 0
-            while cursor < pending.count && running < limit {
+            while cursor < pending.count && running < governor.limit {
                 let range = pending[cursor]
                 cursor += 1
                 running += 1
@@ -146,9 +303,10 @@ final class RangeDownloader {
                         range: range,
                         url: url,
                         headers: headers,
-                        totalSize: totalSize,
                         partURL: partURL,
                         taskID: taskID,
+                        policy: policy,
+                        governor: governor,
                         onProgress: onProgress,
                         onChunkCompleted: onChunkCompleted,
                         isCancelled: isCancelled
@@ -158,24 +316,25 @@ final class RangeDownloader {
             while running > 0 {
                 _ = try await group.next()
                 running -= 1
-                if cursor < pending.count {
-                    let range = pending[cursor]
-                    cursor += 1
-                    running += 1
-                    group.addTask { [weak self] in
-                        guard let self else { return }
-                        try await self.fetchChunk(
-                            range: range,
-                            url: url,
-                            headers: headers,
-                            totalSize: totalSize,
-                            partURL: partURL,
-                            taskID: taskID,
-                            onProgress: onProgress,
-                            onChunkCompleted: onChunkCompleted,
-                            isCancelled: isCancelled
-                        )
-                    }
+                // 闸门被压低时不再补新片，等前面几片收尾
+                guard cursor < pending.count, running < governor.limit else { continue }
+                let range = pending[cursor]
+                cursor += 1
+                running += 1
+                group.addTask { [weak self] in
+                    guard let self else { return }
+                    try await self.fetchChunk(
+                        range: range,
+                        url: url,
+                        headers: headers,
+                        partURL: partURL,
+                        taskID: taskID,
+                        policy: policy,
+                        governor: governor,
+                        onProgress: onProgress,
+                        onChunkCompleted: onChunkCompleted,
+                        isCancelled: isCancelled
+                    )
                 }
             }
         }
@@ -190,30 +349,88 @@ final class RangeDownloader {
         for fetcher in fetchers { fetcher.cancel() }
     }
 
+    private func isCancelled() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return cancelled
+    }
+
     // MARK: 单片
 
     private func fetchChunk(
         range: ChunkRange,
         url: String,
         headers: [String: String],
-        totalSize: Int64,
         partURL: URL,
         taskID: UUID,
+        policy: RetryPolicy,
+        governor: ConcurrencyGovernor,
         onProgress: @escaping (Int, Int64) -> Void,
         onChunkCompleted: @escaping (Int) -> Void,
         isCancelled: @escaping () -> Bool
     ) async throws {
-        if isCancelled() || Task.isCancelled { throw DownloadError.cancelled }
-
         let chunkURL = DownloadStore.shared.chunkURL(for: taskID, index: range.index)
-        var existing = fileSize(chunkURL)
-        if existing > range.length { existing = 0; try? FileManager.default.removeItem(at: chunkURL) }
-        if existing == range.length {
-            onProgress(range.index, range.length)
-            onChunkCompleted(range.index)
-            return
-        }
 
+        for attempt in 0...policy.attempts {
+            if isCancelled() || Task.isCancelled { throw DownloadError.cancelled }
+
+            // 每一轮都重新读账本：重试时要从已经落盘的长度接着要 Range
+            var existing = fileSize(chunkURL)
+            if existing > range.length {
+                existing = 0
+                try? FileManager.default.removeItem(at: chunkURL)
+            }
+            if existing == range.length {
+                onProgress(range.index, range.length)
+                onChunkCompleted(range.index)
+                return
+            }
+
+            do {
+                try await fetchOnce(
+                    range: range,
+                    existing: existing,
+                    url: url,
+                    headers: headers,
+                    chunkURL: chunkURL,
+                    taskID: taskID,
+                    onProgress: onProgress
+                )
+                try copyChunk(chunkURL, to: partURL, at: range.offset)
+                try? FileManager.default.removeItem(at: chunkURL)
+                governor.speedUp()
+                onProgress(range.index, range.length)
+                onChunkCompleted(range.index)
+                return
+            } catch {
+                if Task.isCancelled || isCancelled() { throw DownloadError.cancelled }
+                let downloadError = error as? DownloadError
+                if let downloadError, case .cancelled = downloadError { throw DownloadError.cancelled }
+
+                let retryable = downloadError?.isRetryable ?? false
+                let throttled = downloadError?.isThrottled ?? false
+                // 最后一行必须抛出去，没有「跳出循环再统一抛」这种说法
+                guard retryable, attempt < policy.attempts else { throw error }
+
+                if throttled { governor.slowDown() }
+                let wait = policy.delay(forAttempt: attempt + 1, throttled: throttled)
+                try? await Task.sleep(nanoseconds: UInt64(wait * 1_000_000_000))
+            }
+        }
+        // for 循环正常走完意味着所有尝试都失败且最后一轮没有抛错（理论上不会发生）
+        throw DownloadError.empty
+    }
+
+    /// 单次抓取：从 `existing` 续到 `range.end`，落盘后校验长度。
+    private func fetchOnce(
+        range: ChunkRange,
+        existing: Int64,
+        url: String,
+        headers: [String: String],
+        chunkURL: URL,
+        taskID: UUID,
+        onProgress: @escaping (Int, Int64) -> Void
+    ) async throws {
         guard let target = URL(string: url) else { throw DownloadError.io("直链不合法") }
         var request = URLRequest(url: target)
         request.httpMethod = "GET"
@@ -235,23 +452,19 @@ final class RangeDownloader {
         activeFetchers[fetcherID] = fetcher
         lock.unlock()
 
-        do {
-            _ = try await fetcher.run(request: request)
-        } catch {
+        defer {
             lock.lock()
             activeFetchers[fetcherID] = nil
             lock.unlock()
-            throw error
         }
-        lock.lock()
-        activeFetchers[fetcherID] = nil
-        lock.unlock()
 
-        // 分片文件 → 半成品的对应偏移
-        try copyChunk(chunkURL, to: partURL, at: range.offset)
-        try? FileManager.default.removeItem(at: chunkURL)
-        onProgress(range.index, range.length)
-        onChunkCompleted(range.index)
+        _ = try await fetcher.run(request: request)
+
+        // 服务器可能在 Content-Length 承诺之后提前掐断，长度对不上就不算成功
+        let got = fileSize(chunkURL)
+        if got < range.length {
+            throw DownloadError.incomplete(expect: range.length, got: got)
+        }
     }
 
     // MARK: 文件操作
@@ -361,7 +574,11 @@ final class ChunkFetcher: NSObject, URLSessionDownloadDelegate {
     func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {
         if let http = downloadTask.response as? HTTPURLResponse,
            !(200...299).contains(http.statusCode) {
-            failure = DownloadError.badStatus(http.statusCode)
+            // 错误响应体本身通常就是答案（"Precondition Failed"、"请求被拦截"…），截一段带出去
+            failure = DownloadError.serverRejected(
+                code: http.statusCode,
+                detail: Self.snippet(at: location)
+            )
             return
         }
         let manager = FileManager.default
@@ -400,6 +617,20 @@ final class ChunkFetcher: NSObject, URLSessionDownloadDelegate {
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
         finish(error: error)
+    }
+
+    /// 从错误响应体里截一小段可读文本（最多 180 字），用于把「为什么 412」告诉用户。
+    private static func snippet(at url: URL) -> String {
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return "" }
+        defer { try? handle.close() }
+        let data = (try? handle.read(upToCount: 2048)) ?? Data()
+        guard !data.isEmpty else { return "" }
+        let text = String(decoding: data, as: UTF8.self)
+            .replacingOccurrences(of: "\n", with: " ")
+            .replacingOccurrences(of: "\r", with: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleaned = text.split(separator: " ").joined(separator: " ")
+        return String(cleaned.prefix(180))
     }
 
     // MARK: 收尾

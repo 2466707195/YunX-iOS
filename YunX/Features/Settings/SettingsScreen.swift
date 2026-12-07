@@ -32,8 +32,6 @@ struct SettingsScreen: View {
 
                     SectionHeader(title: "关于")
                     aboutCard
-
-                    disclaimer
                 }
                 .padding(.horizontal, AuroraMetrics.pagePadding)
                 .padding(.top, 4)
@@ -257,20 +255,6 @@ struct SettingsScreen: View {
         }
     }
 
-    private var disclaimer: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Text("本应用仅供个人学习与技术交流")
-                .font(AuroraFont.labelMedium)
-                .foregroundStyle(Aurora.inkSoft)
-            Text("解析与下载依赖各平台的公开接口；平台改版或提高风控时，对应解析器可能失效。请遵守平台服务条款，下载内容请在 24 小时内删除。")
-                .font(.system(size: 11))
-                .foregroundStyle(Aurora.muted)
-                .fixedSize(horizontal: false, vertical: true)
-        }
-        .padding(.horizontal, 6)
-        .padding(.top, 6)
-    }
-
     // MARK: 行组件
 
     private var divider: some View {
@@ -448,7 +432,7 @@ struct AboutSheet: View {
                 }
             }
 
-            Text("本项目参考 CYQawa/YunX（AGPL-3.0）的功能与交互重新实现，仅用于个人学习与技术交流；下载内容版权归原作者所有。")
+            Text("本项目参考 CYQawa/YunX（AGPL-3.0）的功能与交互重新实现；下载内容版权归原作者所有。")
                 .font(.system(size: 11))
                 .foregroundStyle(Aurora.muted)
                 .padding(.horizontal, 6)
